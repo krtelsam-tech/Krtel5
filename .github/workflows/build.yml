@@ -1,4 +1,4 @@
-name: Build Alarm Clock APK
+name: Build Kalarm APK
 
 on:
   push:
@@ -32,6 +32,7 @@ jobs:
 
         mkdir -p app/src/main/java/com/example/alarmclock
         mkdir -p app/src/main/res/values
+        mkdir -p app/src/main/res/drawable
 
         cat > settings.gradle.kts << 'EOF'
         pluginManagement {
@@ -50,7 +51,7 @@ jobs:
             }
         }
 
-        rootProject.name = "AlarmClock"
+        rootProject.name = "Kalarm"
         include(":app")
         EOF
 
@@ -82,8 +83,8 @@ jobs:
                 applicationId = "com.example.alarmclock"
                 minSdk = 24
                 targetSdk = 34
-                versionCode = 4
-                versionName = "4.0"
+                versionCode = 5
+                versionName = "5.0"
             }
 
             buildTypes {
@@ -111,10 +112,64 @@ jobs:
         cat > app/src/main/res/values/themes.xml << 'EOF'
         <?xml version="1.0" encoding="utf-8"?>
         <resources>
-            <style name="Theme.AlarmClock" parent="Theme.AppCompat.Light.NoActionBar">
+            <style name="Theme.Kalarm" parent="Theme.AppCompat.Light.NoActionBar">
                 <item name="android:windowBackground">@android:color/white</item>
             </style>
         </resources>
+        EOF
+
+        cat > app/src/main/res/drawable/ic_launcher_clock.xml << 'EOF'
+        <?xml version="1.0" encoding="utf-8"?>
+        <vector xmlns:android="http://schemas.android.com/apk/res/android"
+            android:width="108dp"
+            android:height="108dp"
+            android:viewportWidth="108"
+            android:viewportHeight="108">
+
+            <!-- Dark rounded background -->
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M14,0h80a14,14 0 0 1,14 14v80a14,14 0 0 1,-14 14h-80a14,14 0 0 1,-14 -14v-80a14,14 0 0 1,14 -14z"/>
+
+            <!-- Yellow outer ring -->
+            <path
+                android:fillColor="#FDE047"
+                android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0"/>
+
+            <!-- White clock face -->
+            <path
+                android:fillColor="#FFFFFF"
+                android:pathData="M54,54m-36,0a36,36 0,1 1,72 0a36,36 0,1 1,-72 0"/>
+
+            <!-- Hour hand (pointing up) -->
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M51,54 L51,26 L57,26 L57,54 Z"/>
+
+            <!-- Minute hand (pointing right) -->
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M51,51 L82,51 L82,57 L51,57 Z"/>
+
+            <!-- Center cap -->
+            <path
+                android:fillColor="#FDE047"
+                android:pathData="M54,54m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0"/>
+
+            <!-- Hour ticks (12, 3, 6, 9) -->
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M52,22 L56,22 L56,26 L52,26 Z"/>
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M82,52 L86,52 L86,56 L82,56 Z"/>
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M52,82 L56,82 L56,86 L52,86 Z"/>
+            <path
+                android:fillColor="#0B1220"
+                android:pathData="M22,52 L26,52 L26,56 L22,56 Z"/>
+        </vector>
         EOF
 
         cat > app/src/main/AndroidManifest.xml << 'EOF'
@@ -133,8 +188,9 @@ jobs:
             <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
             <application
-                android:label="Alarm Clock"
-                android:theme="@style/Theme.AlarmClock">
+                android:label="Kalarm"
+                android:icon="@drawable/ic_launcher_clock"
+                android:theme="@style/Theme.Kalarm">
 
                 <activity
                     android:name=".MainActivity"
@@ -219,8 +275,9 @@ jobs:
                     .apply()
             }
 
+            // Max effective volume is 50% (0.5) even at slider 100%
             fun getVoiceVolume(context: Context): Float =
-                getVoiceVolumePercent(context) / 100f
+                (getVoiceVolumePercent(context) / 100f) * 0.5f
 
             fun getVibrationIntensityPercent(context: Context): Int =
                 prefs(context).getInt(KEY_VIB_INTENSITY, 100)
@@ -517,7 +574,7 @@ jobs:
                     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     val wl = pm?.newWakeLock(
                         PowerManager.PARTIAL_WAKE_LOCK,
-                        "AlarmClock::AlarmWakeLock"
+                        "Kalarm::AlarmWakeLock"
                     )
                     wl?.setReferenceCounted(false)
                     wl?.acquire(20_000L)
@@ -665,7 +722,7 @@ jobs:
 
                 return NotificationCompat.Builder(this, CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                    .setContentTitle("Alarm")
+                    .setContentTitle("Kalarm")
                     .setContentText("Tap to open or press Stop")
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
@@ -771,16 +828,16 @@ jobs:
                     mp.setDataSource(files[index].absolutePath)
 
                     val percent = AlarmSettings.getVoiceVolumePercent(this)
-                    val vol = (percent / 100f).coerceIn(0f, 1f)
+                    val vol = AlarmSettings.getVoiceVolume(this)
                     mp.setVolume(vol, vol)
 
                     mp.prepare()
 
-                    // Boost output gain with LoudnessEnhancer (+0..+1500 mB = up to +15 dB)
+                    // Reduced max boost: up to +7.5 dB (750 mB) at slider 100%
                     if (percent > 0) {
                         try {
                             val enhancer = LoudnessEnhancer(mp.audioSessionId)
-                            val maxGainMb = 1500
+                            val maxGainMb = 750
                             val gainMb = (percent * maxGainMb / 100).coerceIn(0, maxGainMb)
                             enhancer.setTargetGain(gainMb)
                             enhancer.enabled = true
@@ -871,6 +928,7 @@ jobs:
                         val minuteText = if (minute == 0) "" else " " + minute.toString().padStart(2, '0')
                         val text = "The time is " + hour12 + minuteText + " " + ampm
 
+                        // Cap native TTS at 50% too
                         val params = Bundle()
                         params.putFloat(
                             TextToSpeech.Engine.KEY_PARAM_VOLUME,
@@ -1048,7 +1106,7 @@ jobs:
                 }
 
                 val title = TextView(this).apply {
-                    text = "ALARM CLOCK"
+                    text = "KALARM"
                     textSize = 22f
                     gravity = Gravity.CENTER
                     setPadding(0, 0, 0, 32)
@@ -1239,7 +1297,7 @@ jobs:
                         Toast.makeText(this, "Tap 'Allow' to allow background activity", Toast.LENGTH_LONG).show()
                     } catch (_: Exception) {
                         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        Toast.makeText(this, "Find 'Alarm Clock' and set it to 'Not optimized'", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Find 'Kalarm' and set it to 'Not optimized'", Toast.LENGTH_LONG).show()
                     }
                 } catch (_: Exception) {}
             }
