@@ -803,7 +803,10 @@ jobs:
                     text = "DOWNLOAD OFFLINE VOICE"
                     setOnClickListener {
                         try {
-                            startActivity(Intent(Settings.ACTION_TTS_SETTINGS))
+                            val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            startActivity(intent)
                             Toast.makeText(
                                 this@MainActivity,
                                 "Choose your TTS engine, tap 'Install voice data', and download English (US) offline voice.",
