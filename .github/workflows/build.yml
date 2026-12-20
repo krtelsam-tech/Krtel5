@@ -121,6 +121,7 @@ jobs:
         <?xml version="1.0" encoding="utf-8"?>
         <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+            <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.WAKE_LOCK" />
             <uses-permission android:name="android.permission.VIBRATE" />
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -203,6 +204,138 @@ jobs:
 
             fun setVibrationEnabled(context: Context, enabled: Boolean) {
                 prefs(context).edit().putBoolean(KEY_VIBRATION, enabled).apply()
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/ClipDownloader.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.Context
+        import android.net.Uri
+        import android.util.Log
+        import java.io.File
+        import java.net.HttpURLConnection
+        import java.net.URL
+
+        object ClipDownloader {
+            private const val TAG = "ClipDownloader"
+
+            private val BASES = listOf(
+                "https://raw.githubusercontent.com/garrysblog/Speaking-Clock-MP3-Files/main/British-Amy/",
+                "https://cdn.jsdelivr.net/gh/garrysblog/Speaking-Clock-MP3-Files@main/British-Amy/"
+            )
+
+            val CLIPS = linkedMapOf(
+                "the time is" to "076 the time is.mp3",
+                "zero" to "000 0.mp3",
+                "one" to "001 1.mp3",
+                "two" to "002 2.mp3",
+                "three" to "003 3.mp3",
+                "four" to "004 4.mp3",
+                "five" to "005 5.mp3",
+                "six" to "006 6.mp3",
+                "seven" to "007 7.mp3",
+                "eight" to "008 8.mp3",
+                "nine" to "009 9.mp3",
+                "ten" to "010 10.mp3",
+                "eleven" to "011 11.mp3",
+                "twelve" to "012 12.mp3",
+                "thirteen" to "013 13.mp3",
+                "fourteen" to "014 14.mp3",
+                "fifteen" to "015 15.mp3",
+                "sixteen" to "016 16.mp3",
+                "seventeen" to "017 17.mp3",
+                "eighteen" to "018 18.mp3",
+                "nineteen" to "019 19.mp3",
+                "twenty" to "020 20.mp3",
+                "thirty" to "030 30.mp3",
+                "forty" to "040 40.mp3",
+                "fifty" to "050 50.mp3",
+                "A M" to "081 AM.mp3",
+                "P M" to "082 PM.mp3"
+            )
+
+            fun clipsDir(context: Context): File {
+                val dir = File(context.filesDir, "clips")
+                if (!dir.exists()) dir.mkdirs()
+                return dir
+            }
+
+            private fun sanitize(token: String): String =
+                token.replace(" ", "_").replace(Regex("[^a-zA-Z0-9_]"), "")
+
+            fun isPackDownloaded(context: Context): Boolean {
+                val dir = clipsDir(context)
+                for ((token, _) in CLIPS) {
+                    val f = File(dir, sanitize(token) + ".mp3")
+                    if (!f.exists() || f.length() < 500) return false
+                }
+                return true
+            }
+
+            fun clipFile(context: Context, token: String): File? {
+                val f = File(clipsDir(context), sanitize(token) + ".mp3")
+                return if (f.exists() && f.length() > 500) f else null
+            }
+
+            fun downloadAll(
+                context: Context,
+                onProgress: (done: Int, total: Int, token: String) -> Unit
+            ): Boolean {
+                val dir = clipsDir(context)
+                val total = CLIPS.size
+                var done = 0
+
+                for ((token, filename) in CLIPS) {
+                    val outFile = File(dir, sanitize(token) + ".mp3")
+                    if (outFile.exists() && outFile.length() > 500) {
+                        done++
+                        onProgress(done, total, token)
+                        continue
+                    }
+
+                    var ok = false
+                    for (base in BASES) {
+                        try {
+                            val encoded = Uri.encode(filename)
+                            val url = URL(base + encoded)
+                            val conn = url.openConnection() as HttpURLConnection
+                            conn.connectTimeout = 15000
+                            conn.readTimeout = 15000
+                            conn.connect()
+                            val code = conn.responseCode
+                            if (code != 200) {
+                                Log.w(TAG, "HTTP $code for $filename at $base")
+                                conn.disconnect()
+                                continue
+                            }
+                            conn.inputStream.use { input ->
+                                outFile.outputStream().use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                            conn.disconnect()
+                            if (outFile.length() >= 500) {
+                                ok = true
+                                break
+                            } else {
+                                outFile.delete()
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed $token at $base: ${e.message}")
+                        }
+                    }
+
+                    if (!ok) {
+                        Log.e(TAG, "Could not download $token from any source")
+                        return false
+                    }
+
+                    done++
+                    onProgress(done, total, token)
+                }
+                return true
             }
         }
         EOF
@@ -392,12 +525,14 @@ jobs:
         import android.os.VibratorManager
         import android.speech.tts.TextToSpeech
         import androidx.core.app.NotificationCompat
+        import java.io.File
         import java.util.Calendar
         import java.util.Locale
 
         class AlarmService : Service() {
 
             private var player: MediaPlayer? = null
+            private var clipPlayer: MediaPlayer? = null
             private var tts: TextToSpeech? = null
             private var vibrator: Vibrator? = null
 
@@ -434,7 +569,7 @@ jobs:
 
                 if (AlarmSettings.isRingtoneEnabled(this)) startSound()
                 if (AlarmSettings.isVibrationEnabled(this)) startVibration()
-                if (AlarmSettings.isVoiceEnabled(this)) startTts()
+                if (AlarmSettings.isVoiceEnabled(this)) speakTime()
 
                 return START_STICKY
             }
@@ -527,7 +662,99 @@ jobs:
                 }
             }
 
-            private fun startTts() {
+            private fun speakTime() {
+                if (ClipDownloader.isPackDownloaded(this)) {
+                    playTimeClips()
+                } else {
+                    startNativeTts()
+                }
+            }
+
+            private fun playTimeClips() {
+                val tokens = getTimeTokens(Calendar.getInstance())
+                val files = mutableListOf<File>()
+                for (t in tokens) {
+                    val f = ClipDownloader.clipFile(this, t)
+                    if (f != null) files.add(f)
+                }
+                if (files.isEmpty()) {
+                    startNativeTts()
+                    return
+                }
+                playClipAt(files, 0)
+            }
+
+            private fun playClipAt(files: List<File>, index: Int) {
+                if (index >= files.size) return
+                try { clipPlayer?.release() } catch (_: Exception) {}
+                val mp = MediaPlayer()
+                clipPlayer = mp
+                try {
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    mp.setDataSource(files[index].absolutePath)
+                    mp.prepare()
+                    mp.start()
+                    mp.setOnCompletionListener {
+                        playClipAt(files, index + 1)
+                    }
+                } catch (e: Exception) {
+                    playClipAt(files, index + 1)
+                }
+            }
+
+            private fun getTimeTokens(cal: Calendar): List<String> {
+                val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+                val minute = cal.get(Calendar.MINUTE)
+                val ampm = if (hour24 >= 12) "P M" else "A M"
+                val hour12 = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                val hourWords = mapOf(
+                    1 to "one", 2 to "two", 3 to "three", 4 to "four",
+                    5 to "five", 6 to "six", 7 to "seven", 8 to "eight",
+                    9 to "nine", 10 to "ten", 11 to "eleven", 12 to "twelve"
+                )
+                val teenWords = mapOf(
+                    10 to "ten", 11 to "eleven", 12 to "twelve",
+                    13 to "thirteen", 14 to "fourteen", 15 to "fifteen",
+                    16 to "sixteen", 17 to "seventeen", 18 to "eighteen",
+                    19 to "nineteen"
+                )
+                val tensWords = mapOf(
+                    20 to "twenty", 30 to "thirty", 40 to "forty", 50 to "fifty"
+                )
+
+                val tokens = mutableListOf("the time is", hourWords[hour12] ?: "one")
+                if (minute > 0) {
+                    when {
+                        minute < 10 -> {
+                            tokens.add("zero")
+                            tokens.add(hourWords[minute] ?: "one")
+                        }
+                        minute < 20 -> {
+                            tokens.add(teenWords[minute] ?: "ten")
+                        }
+                        minute % 10 == 0 -> {
+                            tokens.add(tensWords[minute] ?: "twenty")
+                        }
+                        else -> {
+                            tokens.add(tensWords[(minute / 10) * 10] ?: "twenty")
+                            tokens.add(hourWords[minute % 10] ?: "one")
+                        }
+                    }
+                }
+                tokens.add(ampm)
+                return tokens
+            }
+
+            private fun startNativeTts() {
                 val listener = TextToSpeech.OnInitListener { status ->
                     if (status == TextToSpeech.SUCCESS) {
                         tts?.language = Locale.US
@@ -564,6 +791,8 @@ jobs:
             private fun stopAlarmEverything() {
                 try { player?.stop(); player?.release() } catch (_: Exception) {}
                 player = null
+                try { clipPlayer?.stop(); clipPlayer?.release() } catch (_: Exception) {}
+                clipPlayer = null
                 try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
                 tts = null
                 try { vibrator?.cancel() } catch (_: Exception) {}
@@ -685,7 +914,6 @@ jobs:
         import android.os.Handler
         import android.os.Looper
         import android.provider.Settings
-        import android.speech.tts.TextToSpeech
         import android.view.Gravity
         import android.widget.Button
         import android.widget.CheckBox
@@ -706,7 +934,8 @@ jobs:
             private lateinit var alarmListContainer: LinearLayout
             private lateinit var timePicker: TimePicker
             private lateinit var ttsStatusText: TextView
-            private var ttsChecker: TextToSpeech? = null
+            private lateinit var downloadVoiceBtn: Button
+            private var downloading = false
 
             override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
@@ -799,35 +1028,13 @@ jobs:
                     }
                 }
 
-                val downloadVoiceBtn = Button(this).apply {
+                downloadVoiceBtn = Button(this).apply {
                     text = "DOWNLOAD OFFLINE VOICE"
-                    setOnClickListener {
-                        try {
-                            val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                            }
-                            startActivity(intent)
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Choose your TTS engine, tap 'Install voice data', and download English (US) offline voice.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        } catch (e: Exception) {
-                            try {
-                                startActivity(Intent("android.speech.tts.engine.INSTALL_TTS_DATA"))
-                            } catch (e2: Exception) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Cannot open TTS settings on this device.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }
+                    setOnClickListener { startVoiceDownload() }
                 }
 
                 ttsStatusText = TextView(this).apply {
-                    text = "Checking voice data..."
+                    text = ""
                     textSize = 12f
                     setPadding(0, 8, 0, 0)
                 }
@@ -850,7 +1057,7 @@ jobs:
                 setContentView(root)
 
                 renderAlarms()
-                checkOfflineVoiceStatus()
+                refreshVoiceStatus()
 
                 val handler = Handler(Looper.getMainLooper())
                 val ticker = object : Runnable {
@@ -864,44 +1071,48 @@ jobs:
                 promptFullScreenIntent()
             }
 
-            private fun checkOfflineVoiceStatus() {
-                val listener = TextToSpeech.OnInitListener { status ->
-                    if (status != TextToSpeech.SUCCESS) {
-                        ttsStatusText.text = "Voice engine unavailable"
-                    } else {
-                        val tts = ttsChecker
-                        if (tts != null) {
-                            try {
-                                val result = tts.setLanguage(Locale.US)
-                                if (result == TextToSpeech.LANG_MISSING_DATA ||
-                                    result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                                    ttsStatusText.text = "Offline English voice not installed. Tap Download."
-                                } else {
-                                    val voices = tts.voices
-                                    val offlineFemale = voices?.firstOrNull {
-                                        it.locale.language == "en" &&
-                                            !it.isNetworkConnectionRequired &&
-                                            it.name.contains("female", ignoreCase = true)
-                                    }
-                                    val offlineAny = voices?.firstOrNull {
-                                        it.locale.language == "en" && !it.isNetworkConnectionRequired
-                                    }
-                                    ttsStatusText.text = when {
-                                        offlineFemale != null ->
-                                            "Offline female voice available: " + offlineFemale.name
-                                        offlineAny != null ->
-                                            "Offline voice available: " + offlineAny.name
-                                        else ->
-                                            "Only network voices available. Tap Download."
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                ttsStatusText.text = "Voice status check failed"
-                            }
+            private fun refreshVoiceStatus() {
+                if (ClipDownloader.isPackDownloaded(this)) {
+                    ttsStatusText.text = "Offline voice pack installed (female voice)"
+                    downloadVoiceBtn.text = "OFFLINE VOICE INSTALLED"
+                    downloadVoiceBtn.isEnabled = false
+                } else {
+                    ttsStatusText.text = "Tap Download for offline female voice"
+                    downloadVoiceBtn.text = "DOWNLOAD OFFLINE VOICE"
+                    downloadVoiceBtn.isEnabled = !downloading
+                }
+            }
+
+            private fun startVoiceDownload() {
+                if (downloading) return
+                if (ClipDownloader.isPackDownloaded(this)) {
+                    refreshVoiceStatus()
+                    return
+                }
+                downloading = true
+                downloadVoiceBtn.isEnabled = false
+                ttsStatusText.text = "Starting download..."
+
+                Thread {
+                    val ok = ClipDownloader.downloadAll(this) { done, total, _ ->
+                        runOnUiThread {
+                            ttsStatusText.text = "Downloading $done/$total..."
                         }
                     }
-                }
-                ttsChecker = TextToSpeech(this, listener)
+                    runOnUiThread {
+                        downloading = false
+                        if (ok) {
+                            ttsStatusText.text = "Offline voice pack installed (female voice)"
+                            downloadVoiceBtn.text = "OFFLINE VOICE INSTALLED"
+                            downloadVoiceBtn.isEnabled = false
+                            Toast.makeText(this, "Offline voice installed", Toast.LENGTH_SHORT).show()
+                        } else {
+                            ttsStatusText.text = "Download failed. Check internet and try again."
+                            downloadVoiceBtn.text = "DOWNLOAD OFFLINE VOICE"
+                            downloadVoiceBtn.isEnabled = true
+                        }
+                    }
+                }.start()
             }
 
             private fun requestPermissionsIfNeeded() {
@@ -996,12 +1207,6 @@ jobs:
                     else -> hour24
                 }
                 return String.format(Locale.US, "%02d:%02d %s", h, minute, ampm)
-            }
-
-            override fun onDestroy() {
-                try { ttsChecker?.stop(); ttsChecker?.shutdown() } catch (_: Exception) {}
-                ttsChecker = null
-                super.onDestroy()
             }
         }
         EOF
