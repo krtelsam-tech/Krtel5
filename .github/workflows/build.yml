@@ -82,8 +82,8 @@ jobs:
                 applicationId = "com.example.alarmclock"
                 minSdk = 24
                 targetSdk = 34
-                versionCode = 3
-                versionName = "3.0"
+                versionCode = 4
+                versionName = "4.0"
             }
 
             buildTypes {
@@ -570,6 +570,7 @@ jobs:
         import android.media.AudioAttributes
         import android.media.MediaPlayer
         import android.media.RingtoneManager
+        import android.media.audiofx.LoudnessEnhancer
         import android.os.Build
         import android.os.Bundle
         import android.os.IBinder
@@ -586,6 +587,7 @@ jobs:
 
             private var player: MediaPlayer? = null
             private var clipPlayer: MediaPlayer? = null
+            private var loudnessEnhancer: LoudnessEnhancer? = null
             private var tts: TextToSpeech? = null
             private var vibrator: Vibrator? = null
 
@@ -729,6 +731,7 @@ jobs:
             }
 
             private fun speakTime() {
+                if (AlarmSettings.getVoiceVolumePercent(this) <= 0) return
                 if (ClipDownloader.isPackDownloaded(this)) {
                     playTimeClips()
                 } else {
@@ -752,7 +755,10 @@ jobs:
 
             private fun playClipAt(files: List<File>, index: Int) {
                 if (index >= files.size) return
+                try { loudnessEnhancer?.release() } catch (_: Exception) {}
+                loudnessEnhancer = null
                 try { clipPlayer?.release() } catch (_: Exception) {}
+
                 val mp = MediaPlayer()
                 clipPlayer = mp
                 try {
@@ -763,9 +769,25 @@ jobs:
                             .build()
                     )
                     mp.setDataSource(files[index].absolutePath)
-                    val vol = AlarmSettings.getVoiceVolume(this)
+
+                    val percent = AlarmSettings.getVoiceVolumePercent(this)
+                    val vol = (percent / 100f).coerceIn(0f, 1f)
                     mp.setVolume(vol, vol)
+
                     mp.prepare()
+
+                    // Boost output gain with LoudnessEnhancer (+0..+1500 mB = up to +15 dB)
+                    if (percent > 0) {
+                        try {
+                            val enhancer = LoudnessEnhancer(mp.audioSessionId)
+                            val maxGainMb = 1500
+                            val gainMb = (percent * maxGainMb / 100).coerceIn(0, maxGainMb)
+                            enhancer.setTargetGain(gainMb)
+                            enhancer.enabled = true
+                            loudnessEnhancer = enhancer
+                        } catch (_: Exception) {}
+                    }
+
                     mp.start()
                     mp.setOnCompletionListener { playClipAt(files, index + 1) }
                 } catch (e: Exception) {
@@ -863,6 +885,8 @@ jobs:
             private fun stopAlarmEverything() {
                 try { player?.stop(); player?.release() } catch (_: Exception) {}
                 player = null
+                try { loudnessEnhancer?.release() } catch (_: Exception) {}
+                loudnessEnhancer = null
                 try { clipPlayer?.stop(); clipPlayer?.release() } catch (_: Exception) {}
                 clipPlayer = null
                 try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
