@@ -83,8 +83,8 @@ jobs:
                 applicationId = "com.example.alarmclock"
                 minSdk = 24
                 targetSdk = 34
-                versionCode = 5
-                versionName = "5.0"
+                versionCode = 6
+                versionName = "6.0"
             }
 
             buildTypes {
@@ -125,38 +125,24 @@ jobs:
             android:height="108dp"
             android:viewportWidth="108"
             android:viewportHeight="108">
-
-            <!-- Dark rounded background -->
             <path
                 android:fillColor="#0B1220"
                 android:pathData="M14,0h80a14,14 0 0 1,14 14v80a14,14 0 0 1,-14 14h-80a14,14 0 0 1,-14 -14v-80a14,14 0 0 1,14 -14z"/>
-
-            <!-- Yellow outer ring -->
             <path
                 android:fillColor="#FDE047"
                 android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0"/>
-
-            <!-- White clock face -->
             <path
                 android:fillColor="#FFFFFF"
                 android:pathData="M54,54m-36,0a36,36 0,1 1,72 0a36,36 0,1 1,-72 0"/>
-
-            <!-- Hour hand (pointing up) -->
             <path
                 android:fillColor="#0B1220"
                 android:pathData="M51,54 L51,26 L57,26 L57,54 Z"/>
-
-            <!-- Minute hand (pointing right) -->
             <path
                 android:fillColor="#0B1220"
                 android:pathData="M51,51 L82,51 L82,57 L51,57 Z"/>
-
-            <!-- Center cap -->
             <path
                 android:fillColor="#FDE047"
                 android:pathData="M54,54m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0"/>
-
-            <!-- Hour ticks (12, 3, 6, 9) -->
             <path
                 android:fillColor="#0B1220"
                 android:pathData="M52,22 L56,22 L56,26 L52,26 Z"/>
@@ -275,9 +261,9 @@ jobs:
                     .apply()
             }
 
-            // Max effective volume is 50% (0.5) even at slider 100%
+            // Max effective volume is now 25% (0.25) even at slider 100%
             fun getVoiceVolume(context: Context): Float =
-                (getVoiceVolumePercent(context) / 100f) * 0.5f
+                (getVoiceVolumePercent(context) / 100f) * 0.25f
 
             fun getVibrationIntensityPercent(context: Context): Int =
                 prefs(context).getInt(KEY_VIB_INTENSITY, 100)
@@ -493,11 +479,22 @@ jobs:
         import org.json.JSONObject
         import java.util.Calendar
 
-        data class AlarmItem(val id: Int, val hour: Int, val minute: Int, val triggerAt: Long)
+        // repeatDays: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
+        // Empty list = one-shot (fires once, then removed)
+        // All 7 days = every day
+        data class AlarmItem(
+            val id: Int,
+            val hour: Int,
+            val minute: Int,
+            val triggerAt: Long,
+            val repeatDays: List<Int>
+        )
 
         object AlarmStorage {
             private const val PREFS = "alarm_prefs"
             private const val KEY = "alarms"
+
+            val ALL_DAYS = listOf(0, 1, 2, 3, 4, 5, 6)
 
             fun loadAll(context: Context): MutableList<AlarmItem> {
                 val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -506,11 +503,22 @@ jobs:
                 val list = mutableListOf<AlarmItem>()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
+                    val daysArr = o.optJSONArray("repeatDays")
+                    val days = mutableListOf<Int>()
+                    if (daysArr != null) {
+                        for (j in 0 until daysArr.length()) {
+                            days.add(daysArr.getInt(j))
+                        }
+                    } else {
+                        // Old alarm without repeatDays: default to daily
+                        days.addAll(ALL_DAYS)
+                    }
                     list.add(AlarmItem(
                         o.getInt("id"),
                         o.getInt("hour"),
                         o.getInt("minute"),
-                        o.getLong("triggerAt")
+                        o.getLong("triggerAt"),
+                        days
                     ))
                 }
                 return list
@@ -524,29 +532,21 @@ jobs:
                         put("hour", a.hour)
                         put("minute", a.minute)
                         put("triggerAt", a.triggerAt)
+                        put("repeatDays", JSONArray(a.repeatDays))
                     })
                 }
                 context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .edit().putString(KEY, arr.toString()).apply()
             }
 
-            fun add(context: Context, hour: Int, minute: Int): AlarmItem {
-                val now = Calendar.getInstance()
-                val target = Calendar.getInstance().apply {
-                    set(Calendar.HOUR_OF_DAY, hour)
-                    set(Calendar.MINUTE, minute)
-                    set(Calendar.SECOND, 0)
-                    set(Calendar.MILLISECOND, 0)
-                    if (timeInMillis <= now.timeInMillis) {
-                        add(Calendar.DAY_OF_YEAR, 1)
-                    }
-                }
+            fun add(context: Context, hour: Int, minute: Int, repeatDays: List<Int>): AlarmItem {
+                val next = computeNextTrigger(hour, minute, repeatDays)
                 val list = loadAll(context)
                 val id = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
-                val item = AlarmItem(id, hour, minute, target.timeInMillis)
+                val item = AlarmItem(id, hour, minute, next, repeatDays)
                 list.add(item)
                 saveAll(context, list)
-                AlarmScheduler.schedule(context, item.triggerAt, item.id)
+                AlarmScheduler.schedule(context, next, id)
                 return item
             }
 
@@ -555,6 +555,55 @@ jobs:
                 list.removeAll { it.id == id }
                 saveAll(context, list)
                 AlarmScheduler.cancel(context, id)
+            }
+
+            // Called by AlarmReceiver after firing.
+            // If repeatDays is empty -> one-shot: remove alarm from storage.
+            // Otherwise -> compute next matching day and reschedule.
+            fun rescheduleAfterFire(context: Context, id: Int) {
+                val list = loadAll(context)
+                val alarm = list.firstOrNull { it.id == id } ?: return
+
+                if (alarm.repeatDays.isEmpty()) {
+                    val newList = list.filter { it.id != id }
+                    saveAll(context, newList)
+                    return
+                }
+
+                val next = computeNextTrigger(alarm.hour, alarm.minute, alarm.repeatDays)
+                val newList = list.map {
+                    if (it.id == id) it.copy(triggerAt = next) else it
+                }
+                saveAll(context, newList)
+                AlarmScheduler.schedule(context, next, id)
+            }
+
+            // Compute the next future trigger time for hour:minute on selected days.
+            // If repeatDays is empty or contains all 7 days, fires every day.
+            fun computeNextTrigger(hour: Int, minute: Int, repeatDays: List<Int>): Long {
+                val now = Calendar.getInstance()
+                val target = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, hour)
+                    set(Calendar.MINUTE, minute)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                if (target.timeInMillis <= now.timeInMillis) {
+                    target.add(Calendar.DAY_OF_YEAR, 1)
+                }
+
+                val needDayFilter = repeatDays.isNotEmpty() && repeatDays.size < 7
+                if (needDayFilter) {
+                    var guard = 0
+                    while (guard < 8) {
+                        val calDow = target.get(Calendar.DAY_OF_WEEK) // 1=Sun..7=Sat
+                        val ourDow = (calDow + 5) % 7 // 0=Mon..6=Sun
+                        if (repeatDays.contains(ourDow)) break
+                        target.add(Calendar.DAY_OF_YEAR, 1)
+                        guard++
+                    }
+                }
+                return target.timeInMillis
             }
         }
         EOF
@@ -581,6 +630,12 @@ jobs:
                 } catch (_: Exception) {}
 
                 val id = intent.getIntExtra("requestCode", 0)
+
+                // Re-schedule BEFORE starting service (safer if service is slow)
+                try {
+                    AlarmStorage.rescheduleAfterFire(context, id)
+                } catch (_: Exception) {}
+
                 val serviceIntent = Intent(context, AlarmService::class.java).apply {
                     action = AlarmService.ACTION_START
                     putExtra("requestCode", id)
@@ -607,6 +662,13 @@ jobs:
                     for (a in list) {
                         if (a.triggerAt > now) {
                             AlarmScheduler.schedule(context, a.triggerAt, a.id)
+                        } else {
+                            // Missed while phone was off: recompute next
+                            val next = AlarmStorage.computeNextTrigger(a.hour, a.minute, a.repeatDays)
+                            val updated = a.copy(triggerAt = next)
+                            val newList = list.map { if (it.id == a.id) updated else it }
+                            AlarmStorage.saveAll(context, newList)
+                            AlarmScheduler.schedule(context, next, a.id)
                         }
                     }
                 }
@@ -833,11 +895,11 @@ jobs:
 
                     mp.prepare()
 
-                    // Reduced max boost: up to +7.5 dB (750 mB) at slider 100%
+                    // Reduced max boost: up to +3.75 dB (375 mB) at slider 100%
                     if (percent > 0) {
                         try {
                             val enhancer = LoudnessEnhancer(mp.audioSessionId)
-                            val maxGainMb = 750
+                            val maxGainMb = 375
                             val gainMb = (percent * maxGainMb / 100).coerceIn(0, maxGainMb)
                             enhancer.setTargetGain(gainMb)
                             enhancer.enabled = true
@@ -928,7 +990,7 @@ jobs:
                         val minuteText = if (minute == 0) "" else " " + minute.toString().padStart(2, '0')
                         val text = "The time is " + hour12 + minuteText + " " + ampm
 
-                        // Cap native TTS at 50% too
+                        // Cap native TTS at 25%
                         val params = Bundle()
                         params.putFloat(
                             TextToSpeech.Engine.KEY_PARAM_VOLUME,
@@ -1092,6 +1154,7 @@ jobs:
             private lateinit var timePicker: TimePicker
             private lateinit var ttsStatusText: TextView
             private lateinit var downloadVoiceBtn: Button
+            private lateinit var dayCheckboxes: List<CheckBox>
             private var downloading = false
 
             override fun onCreate(savedInstanceState: Bundle?) {
@@ -1127,6 +1190,33 @@ jobs:
                     setIs24HourView(false)
                 }
 
+                // ============ WEEK DAY SELECTION ============
+                val dayLabel = TextView(this).apply {
+                    text = "Repeat (leave all checked for every day)"
+                    textSize = 12f
+                    setPadding(0, 24, 0, 8)
+                }
+
+                val dayRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 0, 0, 16)
+                }
+                val dayNames = listOf("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+                val checkboxes = mutableListOf<CheckBox>()
+                for (i in 0..6) {
+                    val cb = CheckBox(this).apply {
+                        text = dayNames[i]
+                        textSize = 12f
+                        isChecked = true
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                        )
+                    }
+                    checkboxes.add(cb)
+                    dayRow.addView(cb)
+                }
+                dayCheckboxes = checkboxes
+
                 val setBtn = Button(this).apply {
                     text = "SET ALARM"
                     setOnClickListener {
@@ -1135,11 +1225,19 @@ jobs:
                         val m = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
                             timePicker.minute else timePicker.currentMinute
 
-                        val item = AlarmStorage.add(this@MainActivity, h, m)
+                        val repeatDays = mutableListOf<Int>()
+                        for (i in 0..6) {
+                            if (dayCheckboxes[i].isChecked) repeatDays.add(i)
+                        }
+                        // All checked -> treated as "every day" (same as before)
+                        // None checked -> one-shot alarm
+
+                        val item = AlarmStorage.add(this@MainActivity, h, m, repeatDays)
                         renderAlarms()
+                        val daysDesc = formatDays(repeatDays)
                         Toast.makeText(
                             this@MainActivity,
-                            "Alarm set for " + formatAlarmTime(item.hour, item.minute),
+                            "Alarm set for " + formatAlarmTime(item.hour, item.minute) + " · " + daysDesc,
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -1245,6 +1343,8 @@ jobs:
                 main.addView(clockText)
                 main.addView(dateText)
                 main.addView(timePicker)
+                main.addView(dayLabel)
+                main.addView(dayRow)
                 main.addView(setBtn)
                 main.addView(alarmListTitle)
                 main.addView(alarmListContainer)
@@ -1277,6 +1377,13 @@ jobs:
 
                 promptFullScreenIntent()
                 promptBatteryOptimizationOnce()
+            }
+
+            private fun formatDays(days: List<Int>): String {
+                if (days.isEmpty()) return "Once"
+                if (days.size >= 7) return "Every day"
+                val names = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+                return days.sorted().joinToString(" ") { names[it] }
             }
 
             private fun openBatteryOptimization() {
@@ -1423,14 +1530,24 @@ jobs:
                         setBackgroundColor(0xFF131C31.toInt())
                         gravity = Gravity.CENTER_VERTICAL
                     }
-                    val timeText = TextView(this).apply {
-                        text = formatAlarmTime(item.hour, item.minute)
-                        textSize = 20f
-                        setTextColor(0xFFFFFFFF.toInt())
+                    val textCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(
                             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
                         )
                     }
+                    val timeText = TextView(this).apply {
+                        text = formatAlarmTime(item.hour, item.minute)
+                        textSize = 20f
+                        setTextColor(0xFFFFFFFF.toInt())
+                    }
+                    val daysText = TextView(this).apply {
+                        text = formatDays(item.repeatDays)
+                        textSize = 12f
+                        setTextColor(0xFF93C5FD.toInt())
+                    }
+                    textCol.addView(timeText)
+                    textCol.addView(daysText)
                     val delBtn = Button(this).apply {
                         text = "Delete"
                         setOnClickListener {
@@ -1438,7 +1555,7 @@ jobs:
                             renderAlarms()
                         }
                     }
-                    row.addView(timeText)
+                    row.addView(textCol)
                     row.addView(delBtn)
                     alarmListContainer.addView(row)
                 }
