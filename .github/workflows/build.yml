@@ -37,9 +37,17 @@ jobs:
         cat > settings.gradle.kts << 'EOF'
         pluginManagement {
             repositories {
-                google()
+                maven { url = uri("https://repo.maven.apache.org/maven2") }
                 mavenCentral()
+                google()
                 gradlePluginPortal()
+            }
+            resolutionStrategy {
+                eachPlugin {
+                    if (requested.id.id == "org.jetbrains.kotlin.android") {
+                        useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25")
+                    }
+                }
             }
         }
 
@@ -58,7 +66,7 @@ jobs:
         cat > build.gradle.kts << 'EOF'
         plugins {
             id("com.android.application") version "8.5.2" apply false
-            id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+            id("org.jetbrains.kotlin.android") version "1.9.25" apply false
         }
         EOF
 
@@ -261,7 +269,7 @@ jobs:
                     .apply()
             }
 
-            // Max effective volume is now 25% (0.25) even at slider 100%
+            // Max effective volume is 25% (0.25) even at slider 100%
             fun getVoiceVolume(context: Context): Float =
                 (getVoiceVolumePercent(context) / 100f) * 0.25f
 
@@ -510,7 +518,6 @@ jobs:
                             days.add(daysArr.getInt(j))
                         }
                     } else {
-                        // Old alarm without repeatDays: default to daily
                         days.addAll(ALL_DAYS)
                     }
                     list.add(AlarmItem(
@@ -557,9 +564,6 @@ jobs:
                 AlarmScheduler.cancel(context, id)
             }
 
-            // Called by AlarmReceiver after firing.
-            // If repeatDays is empty -> one-shot: remove alarm from storage.
-            // Otherwise -> compute next matching day and reschedule.
             fun rescheduleAfterFire(context: Context, id: Int) {
                 val list = loadAll(context)
                 val alarm = list.firstOrNull { it.id == id } ?: return
@@ -578,8 +582,6 @@ jobs:
                 AlarmScheduler.schedule(context, next, id)
             }
 
-            // Compute the next future trigger time for hour:minute on selected days.
-            // If repeatDays is empty or contains all 7 days, fires every day.
             fun computeNextTrigger(hour: Int, minute: Int, repeatDays: List<Int>): Long {
                 val now = Calendar.getInstance()
                 val target = Calendar.getInstance().apply {
@@ -596,8 +598,8 @@ jobs:
                 if (needDayFilter) {
                     var guard = 0
                     while (guard < 8) {
-                        val calDow = target.get(Calendar.DAY_OF_WEEK) // 1=Sun..7=Sat
-                        val ourDow = (calDow + 5) % 7 // 0=Mon..6=Sun
+                        val calDow = target.get(Calendar.DAY_OF_WEEK)
+                        val ourDow = (calDow + 5) % 7
                         if (repeatDays.contains(ourDow)) break
                         target.add(Calendar.DAY_OF_YEAR, 1)
                         guard++
@@ -631,7 +633,6 @@ jobs:
 
                 val id = intent.getIntExtra("requestCode", 0)
 
-                // Re-schedule BEFORE starting service (safer if service is slow)
                 try {
                     AlarmStorage.rescheduleAfterFire(context, id)
                 } catch (_: Exception) {}
@@ -663,7 +664,6 @@ jobs:
                         if (a.triggerAt > now) {
                             AlarmScheduler.schedule(context, a.triggerAt, a.id)
                         } else {
-                            // Missed while phone was off: recompute next
                             val next = AlarmStorage.computeNextTrigger(a.hour, a.minute, a.repeatDays)
                             val updated = a.copy(triggerAt = next)
                             val newList = list.map { if (it.id == a.id) updated else it }
@@ -895,7 +895,6 @@ jobs:
 
                     mp.prepare()
 
-                    // Reduced max boost: up to +3.75 dB (375 mB) at slider 100%
                     if (percent > 0) {
                         try {
                             val enhancer = LoudnessEnhancer(mp.audioSessionId)
@@ -990,7 +989,6 @@ jobs:
                         val minuteText = if (minute == 0) "" else " " + minute.toString().padStart(2, '0')
                         val text = "The time is " + hour12 + minuteText + " " + ampm
 
-                        // Cap native TTS at 25%
                         val params = Bundle()
                         params.putFloat(
                             TextToSpeech.Engine.KEY_PARAM_VOLUME,
@@ -1190,7 +1188,6 @@ jobs:
                     setIs24HourView(false)
                 }
 
-                // ============ WEEK DAY SELECTION ============
                 val dayLabel = TextView(this).apply {
                     text = "Repeat (leave all checked for every day)"
                     textSize = 12f
@@ -1229,8 +1226,6 @@ jobs:
                         for (i in 0..6) {
                             if (dayCheckboxes[i].isChecked) repeatDays.add(i)
                         }
-                        // All checked -> treated as "every day" (same as before)
-                        // None checked -> one-shot alarm
 
                         val item = AlarmStorage.add(this@MainActivity, h, m, repeatDays)
                         renderAlarms()
