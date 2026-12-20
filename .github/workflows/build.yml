@@ -1,0 +1,833 @@
+name: Build Alarm Clock APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6.0.2
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v5
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Generate project files
+      run: |
+        set -e
+
+        find . -name "local.properties" -type f -delete
+        rm -f settings.gradle build.gradle app/build.gradle
+        rm -rf gradle/wrapper gradlew gradlew.bat
+        rm -rf app/src/main/java app/src/main/res app/src/main/assets
+
+        mkdir -p app/src/main/java/com/example/alarmclock
+        mkdir -p app/src/main/res/values
+
+        cat > settings.gradle.kts << 'EOF'
+        pluginManagement {
+            repositories {
+                google()
+                mavenCentral()
+                gradlePluginPortal()
+            }
+        }
+
+        dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+                google()
+                mavenCentral()
+            }
+        }
+
+        rootProject.name = "AlarmClock"
+        include(":app")
+        EOF
+
+        cat > build.gradle.kts << 'EOF'
+        plugins {
+            id("com.android.application") version "8.5.2" apply false
+            id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+        }
+        EOF
+
+        cat > gradle.properties << 'EOF'
+        org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+        android.useAndroidX=true
+        kotlin.code.style=official
+        android.nonTransitiveRClass=true
+        EOF
+
+        cat > app/build.gradle.kts << 'EOF'
+        plugins {
+            id("com.android.application")
+            id("org.jetbrains.kotlin.android")
+        }
+
+        android {
+            namespace = "com.example.alarmclock"
+            compileSdk = 34
+
+            defaultConfig {
+                applicationId = "com.example.alarmclock"
+                minSdk = 24
+                targetSdk = 34
+                versionCode = 1
+                versionName = "1.0"
+            }
+
+            buildTypes {
+                release {
+                    isMinifyEnabled = false
+                }
+            }
+
+            compileOptions {
+                sourceCompatibility = JavaVersion.VERSION_17
+                targetCompatibility = JavaVersion.VERSION_17
+            }
+
+            kotlinOptions {
+                jvmTarget = "17"
+            }
+        }
+
+        dependencies {
+            implementation("androidx.appcompat:appcompat:1.7.0")
+            implementation("androidx.core:core-ktx:1.13.1")
+        }
+        EOF
+
+        cat > app/src/main/res/values/themes.xml << 'EOF'
+        <?xml version="1.0" encoding="utf-8"?>
+        <resources>
+            <style name="Theme.AlarmClock" parent="Theme.AppCompat.Light.NoActionBar">
+                <item name="android:windowBackground">@android:color/white</item>
+            </style>
+        </resources>
+        EOF
+
+        cat > app/src/main/AndroidManifest.xml << 'EOF'
+        <?xml version="1.0" encoding="utf-8"?>
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+            <uses-permission android:name="android.permission.WAKE_LOCK" />
+            <uses-permission android:name="android.permission.VIBRATE" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+            <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+            <application
+                android:label="Alarm Clock"
+                android:theme="@style/Theme.AlarmClock">
+
+                <activity
+                    android:name=".MainActivity"
+                    android:exported="true">
+                    <intent-filter>
+                        <action android:name="android.intent.action.MAIN" />
+                        <category android:name="android.intent.category.LAUNCHER" />
+                    </intent-filter>
+                </activity>
+
+                <activity
+                    android:name=".AlarmActivity"
+                    android:exported="false"
+                    android:showWhenLocked="true"
+                    android:turnScreenOn="true"
+                    android:launchMode="singleInstance"
+                    android:excludeFromRecents="true" />
+
+                <receiver
+                    android:name=".AlarmReceiver"
+                    android:exported="false" />
+
+                <receiver
+                    android:name=".BootReceiver"
+                    android:exported="true">
+                    <intent-filter>
+                        <action android:name="android.intent.action.BOOT_COMPLETED" />
+                    </intent-filter>
+                </receiver>
+
+                <service
+                    android:name=".AlarmService"
+                    android:exported="false"
+                    android:foregroundServiceType="mediaPlayback" />
+            </application>
+        </manifest>
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/AlarmScheduler.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.app.AlarmManager
+        import android.app.PendingIntent
+        import android.content.Context
+        import android.content.Intent
+        import android.os.Build
+
+        object AlarmScheduler {
+
+            fun schedule(context: Context, triggerAtMillis: Long, requestCode: Int) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+                val alarmIntent = Intent(context, AlarmReceiver::class.java).apply {
+                    putExtra("requestCode", requestCode)
+                }
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                else
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                val alarmPi = PendingIntent.getBroadcast(context, requestCode, alarmIntent, flags)
+
+                val showIntent = Intent(context, MainActivity::class.java)
+                val showPi = PendingIntent.getActivity(context, requestCode, showIntent, flags)
+
+                try {
+                    am.setAlarmClock(
+                        AlarmManager.AlarmClockInfo(triggerAtMillis, showPi),
+                        alarmPi
+                    )
+                } catch (e: SecurityException) {
+                    am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi)
+                }
+            }
+
+            fun cancel(context: Context, requestCode: Int) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val alarmIntent = Intent(context, AlarmReceiver::class.java)
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                else
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                val alarmPi = PendingIntent.getBroadcast(context, requestCode, alarmIntent, flags)
+                am.cancel(alarmPi)
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/AlarmStorage.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.Context
+        import org.json.JSONArray
+        import org.json.JSONObject
+        import java.util.Calendar
+
+        data class AlarmItem(val id: Int, val hour: Int, val minute: Int, val triggerAt: Long)
+
+        object AlarmStorage {
+            private const val PREFS = "alarm_prefs"
+            private const val KEY = "alarms"
+
+            fun loadAll(context: Context): MutableList<AlarmItem> {
+                val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val json = prefs.getString(KEY, "[]") ?: "[]"
+                val arr = JSONArray(json)
+                val list = mutableListOf<AlarmItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(AlarmItem(
+                        o.getInt("id"),
+                        o.getInt("hour"),
+                        o.getInt("minute"),
+                        o.getLong("triggerAt")
+                    ))
+                }
+                return list
+            }
+
+            fun saveAll(context: Context, list: List<AlarmItem>) {
+                val arr = JSONArray()
+                for (a in list) {
+                    arr.put(JSONObject().apply {
+                        put("id", a.id)
+                        put("hour", a.hour)
+                        put("minute", a.minute)
+                        put("triggerAt", a.triggerAt)
+                    })
+                }
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(KEY, arr.toString()).apply()
+            }
+
+            fun add(context: Context, hour: Int, minute: Int): AlarmItem {
+                val now = Calendar.getInstance()
+                val target = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, hour)
+                    set(Calendar.MINUTE, minute)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                    if (timeInMillis <= now.timeInMillis) {
+                        add(Calendar.DAY_OF_YEAR, 1)
+                    }
+                }
+                val list = loadAll(context)
+                val id = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+                val item = AlarmItem(id, hour, minute, target.timeInMillis)
+                list.add(item)
+                saveAll(context, list)
+                AlarmScheduler.schedule(context, item.triggerAt, item.id)
+                return item
+            }
+
+            fun remove(context: Context, id: Int) {
+                val list = loadAll(context).toMutableList()
+                list.removeAll { it.id == id }
+                saveAll(context, list)
+                AlarmScheduler.cancel(context, id)
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/AlarmReceiver.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.BroadcastReceiver
+        import android.content.Context
+        import android.content.Intent
+        import androidx.core.content.ContextCompat
+
+        class AlarmReceiver : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val id = intent.getIntExtra("requestCode", 0)
+                val serviceIntent = Intent(context, AlarmService::class.java).apply {
+                    putExtra("requestCode", id)
+                }
+                ContextCompat.startForegroundService(context, serviceIntent)
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/BootReceiver.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.BroadcastReceiver
+        import android.content.Context
+        import android.content.Intent
+
+        class BootReceiver : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                    val list = AlarmStorage.loadAll(context)
+                    val now = System.currentTimeMillis()
+                    for (a in list) {
+                        if (a.triggerAt > now) {
+                            AlarmScheduler.schedule(context, a.triggerAt, a.id)
+                        }
+                    }
+                }
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/AlarmService.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.app.Notification
+        import android.app.NotificationChannel
+        import android.app.NotificationManager
+        import android.app.PendingIntent
+        import android.app.Service
+        import android.content.Intent
+        import android.content.pm.ServiceInfo
+        import android.media.AudioAttributes
+        import android.media.MediaPlayer
+        import android.media.RingtoneManager
+        import android.os.Build
+        import android.os.IBinder
+        import android.os.VibrationEffect
+        import android.os.Vibrator
+        import android.os.VibratorManager
+        import android.speech.tts.TextToSpeech
+        import androidx.core.app.NotificationCompat
+        import java.util.Calendar
+        import java.util.Locale
+
+        class AlarmService : Service() {
+
+            private var player: MediaPlayer? = null
+            private var tts: TextToSpeech? = null
+            private var vibrator: Vibrator? = null
+
+            companion object {
+                const val CHANNEL_ID = "alarm_channel"
+                const val NOTIF_ID = 1001
+            }
+
+            override fun onBind(intent: Intent?): IBinder? = null
+
+            override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                createChannel()
+                val notif = buildFullScreenNotification()
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIF_ID, notif,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        )
+                    } else {
+                        startForeground(NOTIF_ID, notif)
+                    }
+                } catch (e: Exception) {
+                    startForeground(NOTIF_ID, notif)
+                }
+
+                startSound()
+                startVibration()
+                startTts()
+
+                return START_STICKY
+            }
+
+            private fun createChannel() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    val channel = NotificationChannel(
+                        CHANNEL_ID, "Alarms", NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                        enableVibration(true)
+                        setBypassDnd(true)
+                    }
+                    nm.createNotificationChannel(channel)
+                }
+            }
+
+            private fun buildFullScreenNotification(): Notification {
+                val fullScreenIntent = Intent(this, AlarmActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                else PendingIntent.FLAG_UPDATE_CURRENT
+
+                val fullScreenPi = PendingIntent.getActivity(this, 0, fullScreenIntent, piFlags)
+
+                return NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                    .setContentTitle("Alarm")
+                    .setContentText("Tap to stop")
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setFullScreenIntent(fullScreenPi, true)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .build()
+            }
+
+            private fun startSound() {
+                try {
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
+                    player = MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        setDataSource(this@AlarmService, uri)
+                        isLooping = true
+                        prepare()
+                        start()
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
+            private fun startVibration() {
+                try {
+                    vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val vm = getSystemService(VibratorManager::class.java)
+                        vm.defaultVibrator
+                    } else {
+                        @Suppress("DEPRECATION")
+                        getSystemService(Vibrator::class.java)
+                    }
+                    val pattern = longArrayOf(0, 800, 500)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator?.vibrate(pattern, 0)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+
+            private fun startTts() {
+                tts = TextToSpeech(this) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        tts?.language = Locale.US
+                        try {
+                            val voices = tts?.voices
+                            if (voices != null) {
+                                val female = voices.firstOrNull {
+                                    it.locale.language == "en" &&
+                                        it.name.contains("female", ignoreCase = true)
+                                } ?: voices.firstOrNull {
+                                    it.locale.language == "en"
+                                }
+                                if (female != null) tts?.voice = female
+                            }
+                        } catch (_: Exception) {}
+
+                        val cal = Calendar.getInstance()
+                        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+                        val minute = cal.get(Calendar.MINUTE)
+                        val ampm = if (hour24 >= 12) "P M" else "A M"
+                        val hour12 = when {
+                            hour24 == 0 -> 12
+                            hour24 > 12 -> hour24 - 12
+                            else -> hour24
+                        }
+                        val minuteText = if (minute == 0) "" else " " + minute.toString().padStart(2, '0')
+                        val text = "The time is " + hour12 + minuteText + " " + ampm
+                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "alarm_tts")
+                    }
+                }
+            }
+
+            override fun onDestroy() {
+                try { player?.stop(); player?.release() } catch (_: Exception) {}
+                player = null
+                try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+                tts = null
+                try { vibrator?.cancel() } catch (_: Exception) {}
+                super.onDestroy()
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/AlarmActivity.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.Intent
+        import android.graphics.Color
+        import android.os.Build
+        import android.os.Bundle
+        import android.view.Gravity
+        import android.view.WindowManager
+        import android.widget.Button
+        import android.widget.LinearLayout
+        import android.widget.TextView
+        import androidx.appcompat.app.AppCompatActivity
+
+        class AlarmActivity : AppCompatActivity() {
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(true)
+                    setTurnScreenOn(true)
+                } else {
+                    @Suppress("DEPRECATION")
+                    window.addFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    )
+                }
+
+                val layout = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setBackgroundColor(Color.parseColor("#0B1220"))
+                    setPadding(64, 64, 64, 64)
+                }
+
+                val title = TextView(this).apply {
+                    text = "ALARM"
+                    textSize = 48f
+                    setTextColor(Color.parseColor("#FDE047"))
+                    gravity = Gravity.CENTER
+                }
+
+                val subtitle = TextView(this).apply {
+                    text = "Speaking the current time..."
+                    textSize = 18f
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    gravity = Gravity.CENTER
+                    setPadding(0, 24, 0, 64)
+                }
+
+                val stopBtn = Button(this).apply {
+                    text = "Stop"
+                    setOnClickListener {
+                        stopAlarm()
+                        finish()
+                    }
+                }
+
+                val snoozeBtn = Button(this).apply {
+                    text = "Snooze 5 min"
+                    setOnClickListener {
+                        val trigger = System.currentTimeMillis() + 5 * 60 * 1000
+                        AlarmScheduler.schedule(this@AlarmActivity, trigger, 999)
+                        stopAlarm()
+                        finish()
+                    }
+                }
+
+                layout.addView(title)
+                layout.addView(subtitle)
+                layout.addView(stopBtn)
+                layout.addView(snoozeBtn)
+                setContentView(layout)
+            }
+
+            private fun stopAlarm() {
+                stopService(Intent(this, AlarmService::class.java))
+            }
+        }
+        EOF
+
+        cat > app/src/main/java/com/example/alarmclock/MainActivity.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.Manifest
+        import android.app.NotificationManager
+        import android.content.Intent
+        import android.content.pm.PackageManager
+        import android.os.Build
+        import android.os.Bundle
+        import android.os.Handler
+        import android.os.Looper
+        import android.provider.Settings
+        import android.view.Gravity
+        import android.widget.Button
+        import android.widget.LinearLayout
+        import android.widget.ScrollView
+        import android.widget.TextView
+        import android.widget.TimePicker
+        import android.widget.Toast
+        import androidx.appcompat.app.AppCompatActivity
+        import androidx.core.app.ActivityCompat
+        import androidx.core.content.ContextCompat
+        import java.text.SimpleDateFormat
+        import java.util.Calendar
+        import java.util.Locale
+
+        class MainActivity : AppCompatActivity() {
+
+            private lateinit var alarmListContainer: LinearLayout
+            private lateinit var timePicker: TimePicker
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+                super.onCreate(savedInstanceState)
+
+                requestPermissionsIfNeeded()
+
+                val root = ScrollView(this)
+
+                val main = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(48, 48, 48, 48)
+                }
+
+                val title = TextView(this).apply {
+                    text = "ALARM CLOCK"
+                    textSize = 22f
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, 32)
+                }
+
+                val clockText = TextView(this).apply {
+                    textSize = 48f
+                    gravity = Gravity.CENTER
+                }
+                val dateText = TextView(this).apply {
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, 32)
+                }
+                updateClock(clockText, dateText)
+
+                timePicker = TimePicker(this).apply {
+                    setIs24HourView(false)
+                }
+
+                val setBtn = Button(this).apply {
+                    text = "SET ALARM"
+                    setOnClickListener {
+                        val h = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                            timePicker.hour else timePicker.currentHour
+                        val m = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                            timePicker.minute else timePicker.currentMinute
+
+                        val item = AlarmStorage.add(this@MainActivity, h, m)
+                        renderAlarms()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Alarm set for " + formatAlarmTime(item.hour, item.minute),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+
+                val alarmListTitle = TextView(this).apply {
+                    text = "Your Alarms"
+                    textSize = 16f
+                    setPadding(0, 48, 0, 16)
+                }
+
+                alarmListContainer = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+
+                main.addView(title)
+                main.addView(clockText)
+                main.addView(dateText)
+                main.addView(timePicker)
+                main.addView(setBtn)
+                main.addView(alarmListTitle)
+                main.addView(alarmListContainer)
+
+                root.addView(main)
+                setContentView(root)
+
+                renderAlarms()
+
+                val handler = Handler(Looper.getMainLooper())
+                val ticker = object : Runnable {
+                    override fun run() {
+                        updateClock(clockText, dateText)
+                        handler.postDelayed(this, 1000)
+                    }
+                }
+                handler.post(ticker)
+
+                promptFullScreenIntent()
+            }
+
+            private fun requestPermissionsIfNeeded() {
+                val perms = mutableListOf<String>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                        perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+                if (perms.isNotEmpty()) {
+                    ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+                }
+            }
+
+            private fun promptFullScreenIntent() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    if (!nm.canUseFullScreenIntent()) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                                    .setData(android.net.Uri.parse("package:" + packageName))
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+
+            private fun updateClock(timeView: TextView, dateView: TextView) {
+                val now = Calendar.getInstance()
+                val hour24 = now.get(Calendar.HOUR_OF_DAY)
+                val ampm = if (hour24 >= 12) "PM" else "AM"
+                val hour12 = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                val h = hour12.toString().padStart(2, '0')
+                val m = now.get(Calendar.MINUTE).toString().padStart(2, '0')
+                val s = now.get(Calendar.SECOND).toString().padStart(2, '0')
+                timeView.text = "$h:$m:$s $ampm"
+
+                val df = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault())
+                dateView.text = df.format(now.time)
+            }
+
+            private fun renderAlarms() {
+                alarmListContainer.removeAllViews()
+                val list = AlarmStorage.loadAll(this)
+                if (list.isEmpty()) {
+                    val empty = TextView(this).apply {
+                        text = "No alarms set yet."
+                        setPadding(0, 16, 0, 16)
+                    }
+                    alarmListContainer.addView(empty)
+                    return
+                }
+                for (item in list.sortedBy { it.hour * 60 + it.minute }) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(24, 24, 24, 24)
+                        setBackgroundColor(0xFF131C31.toInt())
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val timeText = TextView(this).apply {
+                        text = formatAlarmTime(item.hour, item.minute)
+                        textSize = 20f
+                        setTextColor(0xFFFFFFFF.toInt())
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                        )
+                    }
+                    val delBtn = Button(this).apply {
+                        text = "Delete"
+                        setOnClickListener {
+                            AlarmStorage.remove(this@MainActivity, item.id)
+                            renderAlarms()
+                        }
+                    }
+                    row.addView(timeText)
+                    row.addView(delBtn)
+                    alarmListContainer.addView(row)
+                }
+            }
+
+            private fun formatAlarmTime(hour24: Int, minute: Int): String {
+                val ampm = if (hour24 >= 12) "PM" else "AM"
+                val h = when {
+                    hour24 == 0 -> 12
+                    hour24 > 12 -> hour24 - 12
+                    else -> hour24
+                }
+                return String.format(Locale.US, "%02d:%02d %s", h, minute, ampm)
+            }
+        }
+        EOF
+
+        # Clean CRLF
+        find . -maxdepth 5 -type f \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "*.properties" -o -name "*.kt" -o -name "*.xml" \) -exec sed -i 's/\r$//' {} + || true
+
+        # Generate Gradle 8.7 wrapper
+        gradle wrapper --gradle-version 8.7 --distribution-type bin
+        chmod +x gradlew
+
+        # Build
+        ./gradlew assembleDebug --stacktrace --no-daemon
+
+    - name: Upload APK
+      uses: actions/upload-artifact@v5
+      with:
+        name: debug-apk
+        path: '**/build/outputs/apk/debug/*.apk'
+        if-no-files-found: error
