@@ -82,8 +82,8 @@ jobs:
                 applicationId = "com.example.alarmclock"
                 minSdk = 24
                 targetSdk = 34
-                versionCode = 1
-                versionName = "1.0"
+                versionCode = 2
+                versionName = "2.0"
             }
 
             buildTypes {
@@ -129,6 +129,8 @@ jobs:
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
             <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
             <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
             <application
                 android:label="Alarm Clock"
@@ -366,14 +368,33 @@ jobs:
                 val showIntent = Intent(context, MainActivity::class.java)
                 val showPi = PendingIntent.getActivity(context, requestCode, showIntent, flags)
 
+                // Primary: setAlarmClock — exact, wakes from Doze, ignores battery optimizations
                 try {
                     am.setAlarmClock(
                         AlarmManager.AlarmClockInfo(triggerAtMillis, showPi),
                         alarmPi
                     )
+                    return
                 } catch (e: SecurityException) {
-                    am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi)
+                    // fall through
                 }
+
+                // Fallback 1: exact + allow while idle (RTC_WAKEUP wakes the device)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.setExactAndAllowWhileIdle(
+                            AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi
+                        )
+                    } else {
+                        am.setExact(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi)
+                    }
+                    return
+                } catch (e: SecurityException) {
+                    // fall through
+                }
+
+                // Fallback 2: inexact wakeup
+                am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi)
             }
 
             fun cancel(context: Context, requestCode: Int) {
@@ -469,16 +490,31 @@ jobs:
         import android.content.BroadcastReceiver
         import android.content.Context
         import android.content.Intent
+        import android.os.PowerManager
         import androidx.core.content.ContextCompat
 
         class AlarmReceiver : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                // Hold a short partial wake lock so CPU stays alive until the
+                // foreground service calls startForeground(). Auto-releases after 20s.
+                try {
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val wl = pm?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "AlarmClock::AlarmWakeLock"
+                    )
+                    wl?.setReferenceCounted(false)
+                    wl?.acquire(20_000L)
+                } catch (_: Exception) {}
+
                 val id = intent.getIntExtra("requestCode", 0)
                 val serviceIntent = Intent(context, AlarmService::class.java).apply {
                     action = AlarmService.ACTION_START
                     putExtra("requestCode", id)
                 }
-                ContextCompat.startForegroundService(context, serviceIntent)
+                try {
+                    ContextCompat.startForegroundService(context, serviceIntent)
+                } catch (_: Exception) {}
             }
         }
         EOF
@@ -554,6 +590,8 @@ jobs:
 
                 createChannel()
                 val notif = buildFullScreenNotification()
+
+                // Call startForeground IMMEDIATELY to satisfy Android 12+ rules
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
@@ -564,7 +602,7 @@ jobs:
                         startForeground(NOTIF_ID, notif)
                     }
                 } catch (e: Exception) {
-                    startForeground(NOTIF_ID, notif)
+                    try { startForeground(NOTIF_ID, notif) } catch (_: Exception) {}
                 }
 
                 if (AlarmSettings.isRingtoneEnabled(this)) startSound()
@@ -592,7 +630,9 @@ jobs:
 
             private fun buildFullScreenNotification(): Notification {
                 val fullScreenIntent = Intent(this, AlarmActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_NO_USER_ACTION
                 }
                 val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -611,6 +651,7 @@ jobs:
                     .setContentText("Tap to open or press Stop")
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setFullScreenIntent(fullScreenPi, true)
                     .setOngoing(true)
                     .setAutoCancel(false)
@@ -699,9 +740,7 @@ jobs:
                     mp.setDataSource(files[index].absolutePath)
                     mp.prepare()
                     mp.start()
-                    mp.setOnCompletionListener {
-                        playClipAt(files, index + 1)
-                    }
+                    mp.setOnCompletionListener { playClipAt(files, index + 1) }
                 } catch (e: Exception) {
                     playClipAt(files, index + 1)
                 }
@@ -909,10 +948,12 @@ jobs:
         import android.app.NotificationManager
         import android.content.Intent
         import android.content.pm.PackageManager
+        import android.net.Uri
         import android.os.Build
         import android.os.Bundle
         import android.os.Handler
         import android.os.Looper
+        import android.os.PowerManager
         import android.provider.Settings
         import android.view.Gravity
         import android.widget.Button
@@ -1039,6 +1080,11 @@ jobs:
                     setPadding(0, 8, 0, 0)
                 }
 
+                val batteryOptBtn = Button(this).apply {
+                    text = "DISABLE BATTERY OPTIMIZATION (Recommended)"
+                    setOnClickListener { openBatteryOptimization() }
+                }
+
                 main.addView(title)
                 main.addView(clockText)
                 main.addView(dateText)
@@ -1052,6 +1098,7 @@ jobs:
                 main.addView(cbVibration)
                 main.addView(downloadVoiceBtn)
                 main.addView(ttsStatusText)
+                main.addView(batteryOptBtn)
 
                 root.addView(main)
                 setContentView(root)
@@ -1069,6 +1116,46 @@ jobs:
                 handler.post(ticker)
 
                 promptFullScreenIntent()
+                promptBatteryOptimizationOnce()
+            }
+
+            private fun openBatteryOptimization() {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+                try {
+                    val pm = getSystemService(PowerManager::class.java)
+                    if (pm != null && pm.isIgnoringBatteryOptimizations(packageName)) {
+                        Toast.makeText(this, "Battery optimization already disabled for this app", Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    // Try the direct request dialog first (requires REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                        ).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivity(intent)
+                        Toast.makeText(this, "Tap 'Allow' to allow background activity", Toast.LENGTH_LONG).show()
+                    } catch (_: Exception) {
+                        // Fall back to the general list
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        Toast.makeText(this, "Find 'Alarm Clock' and set it to 'Not optimized'", Toast.LENGTH_LONG).show()
+                    }
+                } catch (_: Exception) {}
+            }
+
+            private fun promptBatteryOptimizationOnce() {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                if (pm.isIgnoringBatteryOptimizations(packageName)) return
+                val prefs = getSharedPreferences("alarm_ui_prefs", MODE_PRIVATE)
+                if (prefs.getBoolean("battery_prompt_shown_v2", false)) return
+                prefs.edit().putBoolean("battery_prompt_shown_v2", true).apply()
+                Toast.makeText(
+                    this,
+                    "For reliable alarms, tap DISABLE BATTERY OPTIMIZATION below",
+                    Toast.LENGTH_LONG
+                ).show()
             }
 
             private fun refreshVoiceStatus() {
@@ -1135,7 +1222,7 @@ jobs:
                         try {
                             startActivity(
                                 Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
-                                    .setData(android.net.Uri.parse("package:" + packageName))
+                                    .setData(Uri.parse("package:" + packageName))
                             )
                         } catch (_: Exception) {}
                     }
