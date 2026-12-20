@@ -82,8 +82,8 @@ jobs:
                 applicationId = "com.example.alarmclock"
                 minSdk = 24
                 targetSdk = 34
-                versionCode = 2
-                versionName = "2.0"
+                versionCode = 3
+                versionName = "3.0"
             }
 
             buildTypes {
@@ -183,6 +183,8 @@ jobs:
             private const val KEY_RINGTONE = "enable_ringtone"
             private const val KEY_VOICE = "enable_voice"
             private const val KEY_VIBRATION = "enable_vibration"
+            private const val KEY_VOICE_VOLUME = "voice_volume_percent"
+            private const val KEY_VIB_INTENSITY = "vibration_intensity_percent"
 
             private fun prefs(context: Context) =
                 context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -206,6 +208,27 @@ jobs:
 
             fun setVibrationEnabled(context: Context, enabled: Boolean) {
                 prefs(context).edit().putBoolean(KEY_VIBRATION, enabled).apply()
+            }
+
+            fun getVoiceVolumePercent(context: Context): Int =
+                prefs(context).getInt(KEY_VOICE_VOLUME, 100)
+
+            fun setVoiceVolumePercent(context: Context, percent: Int) {
+                prefs(context).edit()
+                    .putInt(KEY_VOICE_VOLUME, percent.coerceIn(0, 100))
+                    .apply()
+            }
+
+            fun getVoiceVolume(context: Context): Float =
+                getVoiceVolumePercent(context) / 100f
+
+            fun getVibrationIntensityPercent(context: Context): Int =
+                prefs(context).getInt(KEY_VIB_INTENSITY, 100)
+
+            fun setVibrationIntensityPercent(context: Context, percent: Int) {
+                prefs(context).edit()
+                    .putInt(KEY_VIB_INTENSITY, percent.coerceIn(0, 100))
+                    .apply()
             }
         }
         EOF
@@ -368,7 +391,6 @@ jobs:
                 val showIntent = Intent(context, MainActivity::class.java)
                 val showPi = PendingIntent.getActivity(context, requestCode, showIntent, flags)
 
-                // Primary: setAlarmClock — exact, wakes from Doze, ignores battery optimizations
                 try {
                     am.setAlarmClock(
                         AlarmManager.AlarmClockInfo(triggerAtMillis, showPi),
@@ -376,10 +398,8 @@ jobs:
                     )
                     return
                 } catch (e: SecurityException) {
-                    // fall through
                 }
 
-                // Fallback 1: exact + allow while idle (RTC_WAKEUP wakes the device)
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         am.setExactAndAllowWhileIdle(
@@ -390,10 +410,8 @@ jobs:
                     }
                     return
                 } catch (e: SecurityException) {
-                    // fall through
                 }
 
-                // Fallback 2: inexact wakeup
                 am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarmPi)
             }
 
@@ -495,8 +513,6 @@ jobs:
 
         class AlarmReceiver : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                // Hold a short partial wake lock so CPU stays alive until the
-                // foreground service calls startForeground(). Auto-releases after 20s.
                 try {
                     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     val wl = pm?.newWakeLock(
@@ -555,6 +571,7 @@ jobs:
         import android.media.MediaPlayer
         import android.media.RingtoneManager
         import android.os.Build
+        import android.os.Bundle
         import android.os.IBinder
         import android.os.VibrationEffect
         import android.os.Vibrator
@@ -591,7 +608,6 @@ jobs:
                 createChannel()
                 val notif = buildFullScreenNotification()
 
-                // Call startForeground IMMEDIATELY to satisfy Android 12+ rules
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
@@ -684,6 +700,9 @@ jobs:
 
             private fun startVibration() {
                 try {
+                    val percent = AlarmSettings.getVibrationIntensityPercent(this)
+                    if (percent <= 0) return
+
                     vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val vm = getSystemService(VibratorManager::class.java)
                         vm?.defaultVibrator
@@ -691,12 +710,18 @@ jobs:
                         @Suppress("DEPRECATION")
                         getSystemService(Vibrator::class.java)
                     }
-                    val pattern = longArrayOf(0, 800, 500)
+
+                    val timings = longArrayOf(0, 800, 500)
+
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                        val amp = (percent * 255 / 100).coerceIn(1, 255)
+                        val amplitudes = intArrayOf(0, amp, 0)
+                        vibrator?.vibrate(
+                            VibrationEffect.createWaveform(timings, amplitudes, 0)
+                        )
                     } else {
                         @Suppress("DEPRECATION")
-                        vibrator?.vibrate(pattern, 0)
+                        vibrator?.vibrate(timings, 0)
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -738,6 +763,8 @@ jobs:
                             .build()
                     )
                     mp.setDataSource(files[index].absolutePath)
+                    val vol = AlarmSettings.getVoiceVolume(this)
+                    mp.setVolume(vol, vol)
                     mp.prepare()
                     mp.start()
                     mp.setOnCompletionListener { playClipAt(files, index + 1) }
@@ -821,7 +848,13 @@ jobs:
                         }
                         val minuteText = if (minute == 0) "" else " " + minute.toString().padStart(2, '0')
                         val text = "The time is " + hour12 + minuteText + " " + ampm
-                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "alarm_tts")
+
+                        val params = Bundle()
+                        params.putFloat(
+                            TextToSpeech.Engine.KEY_PARAM_VOLUME,
+                            AlarmSettings.getVoiceVolume(this)
+                        )
+                        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "alarm_tts")
                     }
                 }
                 tts = TextToSpeech(this, listener)
@@ -960,6 +993,7 @@ jobs:
         import android.widget.CheckBox
         import android.widget.LinearLayout
         import android.widget.ScrollView
+        import android.widget.SeekBar
         import android.widget.TextView
         import android.widget.TimePicker
         import android.widget.Toast
@@ -1069,6 +1103,46 @@ jobs:
                     }
                 }
 
+                val voiceVolLabel = TextView(this).apply {
+                    text = "Voice Volume: ${AlarmSettings.getVoiceVolumePercent(this@MainActivity)}%"
+                    textSize = 14f
+                    setPadding(0, 24, 0, 0)
+                }
+                val voiceVolSeek = SeekBar(this).apply {
+                    max = 100
+                    progress = AlarmSettings.getVoiceVolumePercent(this@MainActivity)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                            if (fromUser) {
+                                AlarmSettings.setVoiceVolumePercent(this@MainActivity, progress)
+                                voiceVolLabel.text = "Voice Volume: $progress%"
+                            }
+                        }
+                        override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                        override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                    })
+                }
+
+                val vibIntLabel = TextView(this).apply {
+                    text = "Vibration Intensity: ${AlarmSettings.getVibrationIntensityPercent(this@MainActivity)}%"
+                    textSize = 14f
+                    setPadding(0, 24, 0, 0)
+                }
+                val vibIntSeek = SeekBar(this).apply {
+                    max = 100
+                    progress = AlarmSettings.getVibrationIntensityPercent(this@MainActivity)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                            if (fromUser) {
+                                AlarmSettings.setVibrationIntensityPercent(this@MainActivity, progress)
+                                vibIntLabel.text = "Vibration Intensity: $progress%"
+                            }
+                        }
+                        override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                        override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                    })
+                }
+
                 downloadVoiceBtn = Button(this).apply {
                     text = "DOWNLOAD OFFLINE VOICE"
                     setOnClickListener { startVoiceDownload() }
@@ -1096,6 +1170,10 @@ jobs:
                 main.addView(cbRingtone)
                 main.addView(cbVoice)
                 main.addView(cbVibration)
+                main.addView(voiceVolLabel)
+                main.addView(voiceVolSeek)
+                main.addView(vibIntLabel)
+                main.addView(vibIntSeek)
                 main.addView(downloadVoiceBtn)
                 main.addView(ttsStatusText)
                 main.addView(batteryOptBtn)
@@ -1127,7 +1205,6 @@ jobs:
                         Toast.makeText(this, "Battery optimization already disabled for this app", Toast.LENGTH_SHORT).show()
                         return
                     }
-                    // Try the direct request dialog first (requires REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                     try {
                         val intent = Intent(
                             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
@@ -1137,7 +1214,6 @@ jobs:
                         startActivity(intent)
                         Toast.makeText(this, "Tap 'Allow' to allow background activity", Toast.LENGTH_LONG).show()
                     } catch (_: Exception) {
-                        // Fall back to the general list
                         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         Toast.makeText(this, "Find 'Alarm Clock' and set it to 'Not optimized'", Toast.LENGTH_LONG).show()
                     }
