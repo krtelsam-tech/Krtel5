@@ -170,6 +170,43 @@ jobs:
         </manifest>
         EOF
 
+        cat > app/src/main/java/com/example/alarmclock/AlarmSettings.kt << 'EOF'
+        package com.example.alarmclock
+
+        import android.content.Context
+
+        object AlarmSettings {
+            private const val PREFS = "alarm_settings_v1"
+            private const val KEY_RINGTONE = "enable_ringtone"
+            private const val KEY_VOICE = "enable_voice"
+            private const val KEY_VIBRATION = "enable_vibration"
+
+            private fun prefs(context: Context) =
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+            fun isRingtoneEnabled(context: Context): Boolean =
+                prefs(context).getBoolean(KEY_RINGTONE, true)
+
+            fun setRingtoneEnabled(context: Context, enabled: Boolean) {
+                prefs(context).edit().putBoolean(KEY_RINGTONE, enabled).apply()
+            }
+
+            fun isVoiceEnabled(context: Context): Boolean =
+                prefs(context).getBoolean(KEY_VOICE, true)
+
+            fun setVoiceEnabled(context: Context, enabled: Boolean) {
+                prefs(context).edit().putBoolean(KEY_VOICE, enabled).apply()
+            }
+
+            fun isVibrationEnabled(context: Context): Boolean =
+                prefs(context).getBoolean(KEY_VIBRATION, true)
+
+            fun setVibrationEnabled(context: Context, enabled: Boolean) {
+                prefs(context).edit().putBoolean(KEY_VIBRATION, enabled).apply()
+            }
+        }
+        EOF
+
         cat > app/src/main/java/com/example/alarmclock/AlarmScheduler.kt << 'EOF'
         package com.example.alarmclock
 
@@ -305,6 +342,7 @@ jobs:
             override fun onReceive(context: Context, intent: Intent) {
                 val id = intent.getIntExtra("requestCode", 0)
                 val serviceIntent = Intent(context, AlarmService::class.java).apply {
+                    action = AlarmService.ACTION_START
                     putExtra("requestCode", id)
                 }
                 ContextCompat.startForegroundService(context, serviceIntent)
@@ -366,11 +404,19 @@ jobs:
             companion object {
                 const val CHANNEL_ID = "alarm_channel"
                 const val NOTIF_ID = 1001
+                const val ACTION_START = "com.example.alarmclock.ACTION_START"
+                const val ACTION_STOP = "com.example.alarmclock.ACTION_STOP"
             }
 
             override fun onBind(intent: Intent?): IBinder? = null
 
             override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                if (intent?.action == ACTION_STOP) {
+                    stopAlarmEverything()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 createChannel()
                 val notif = buildFullScreenNotification()
                 try {
@@ -386,9 +432,9 @@ jobs:
                     startForeground(NOTIF_ID, notif)
                 }
 
-                startSound()
-                startVibration()
-                startTts()
+                if (AlarmSettings.isRingtoneEnabled(this)) startSound()
+                if (AlarmSettings.isVibrationEnabled(this)) startVibration()
+                if (AlarmSettings.isVoiceEnabled(this)) startTts()
 
                 return START_STICKY
             }
@@ -417,15 +463,21 @@ jobs:
 
                 val fullScreenPi = PendingIntent.getActivity(this, 0, fullScreenIntent, piFlags)
 
+                val stopIntent = Intent(this, AlarmService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                val stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags)
+
                 return NotificationCompat.Builder(this, CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                     .setContentTitle("Alarm")
-                    .setContentText("Tap to stop")
+                    .setContentText("Tap to open or press Stop")
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
                     .setFullScreenIntent(fullScreenPi, true)
                     .setOngoing(true)
                     .setAutoCancel(false)
+                    .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
                     .build()
             }
 
@@ -506,12 +558,21 @@ jobs:
                 }
             }
 
-            override fun onDestroy() {
+            private fun stopAlarmEverything() {
                 try { player?.stop(); player?.release() } catch (_: Exception) {}
                 player = null
                 try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
                 tts = null
                 try { vibrator?.cancel() } catch (_: Exception) {}
+                vibrator = null
+                try {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.cancel(NOTIF_ID)
+                } catch (_: Exception) {}
+            }
+
+            override fun onDestroy() {
+                stopAlarmEverything()
                 super.onDestroy()
             }
         }
@@ -563,7 +624,11 @@ jobs:
                 }
 
                 val subtitle = TextView(this).apply {
-                    text = "Speaking the current time..."
+                    val parts = mutableListOf<String>()
+                    if (AlarmSettings.isRingtoneEnabled(this@AlarmActivity)) parts.add("Ringing")
+                    if (AlarmSettings.isVoiceEnabled(this@AlarmActivity)) parts.add("Voice")
+                    if (AlarmSettings.isVibrationEnabled(this@AlarmActivity)) parts.add("Vibrating")
+                    text = if (parts.isEmpty()) "Silent alarm" else parts.joinToString(" · ")
                     textSize = 18f
                     setTextColor(Color.parseColor("#93C5FD"))
                     gravity = Gravity.CENTER
@@ -571,7 +636,7 @@ jobs:
                 }
 
                 val stopBtn = Button(this).apply {
-                    text = "Stop"
+                    text = "STOP ALARM"
                     setOnClickListener {
                         stopAlarm()
                         finish()
@@ -596,7 +661,10 @@ jobs:
             }
 
             private fun stopAlarm() {
-                stopService(Intent(this, AlarmService::class.java))
+                val stopIntent = Intent(this, AlarmService::class.java).apply {
+                    action = AlarmService.ACTION_STOP
+                }
+                startService(stopIntent)
             }
         }
         EOF
@@ -613,8 +681,10 @@ jobs:
         import android.os.Handler
         import android.os.Looper
         import android.provider.Settings
+        import android.speech.tts.TextToSpeech
         import android.view.Gravity
         import android.widget.Button
+        import android.widget.CheckBox
         import android.widget.LinearLayout
         import android.widget.ScrollView
         import android.widget.TextView
@@ -631,6 +701,7 @@ jobs:
 
             private lateinit var alarmListContainer: LinearLayout
             private lateinit var timePicker: TimePicker
+            private lateinit var ttsStatusText: TextView
 
             override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
@@ -638,7 +709,6 @@ jobs:
                 requestPermissionsIfNeeded()
 
                 val root = ScrollView(this)
-
                 val main = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(48, 48, 48, 48)
@@ -694,6 +764,67 @@ jobs:
                     orientation = LinearLayout.VERTICAL
                 }
 
+                // ============ SETTINGS ============
+                val settingsTitle = TextView(this).apply {
+                    text = "Alarm Options"
+                    textSize = 16f
+                    setPadding(0, 48, 0, 16)
+                }
+
+                val cbRingtone = CheckBox(this).apply {
+                    text = "Enable Ringtone"
+                    isChecked = AlarmSettings.isRingtoneEnabled(this@MainActivity)
+                    setOnCheckedChangeListener { _, checked ->
+                        AlarmSettings.setRingtoneEnabled(this@MainActivity, checked)
+                    }
+                }
+
+                val cbVoice = CheckBox(this).apply {
+                    text = "Enable Voice"
+                    isChecked = AlarmSettings.isVoiceEnabled(this@MainActivity)
+                    setOnCheckedChangeListener { _, checked ->
+                        AlarmSettings.setVoiceEnabled(this@MainActivity, checked)
+                    }
+                }
+
+                val cbVibration = CheckBox(this).apply {
+                    text = "Enable Vibration"
+                    isChecked = AlarmSettings.isVibrationEnabled(this@MainActivity)
+                    setOnCheckedChangeListener { _, checked ->
+                        AlarmSettings.setVibrationEnabled(this@MainActivity, checked)
+                    }
+                }
+
+                val downloadVoiceBtn = Button(this).apply {
+                    text = "DOWNLOAD OFFLINE VOICE"
+                    setOnClickListener {
+                        try {
+                            startActivity(Intent(Settings.ACTION_TTS_SETTINGS))
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Choose your TTS engine, tap 'Install voice data', and download English (US) offline voice.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } catch (e: Exception) {
+                            try {
+                                startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                            } catch (e2: Exception) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Cannot open TTS settings on this device.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+
+                ttsStatusText = TextView(this).apply {
+                    text = "Checking voice data..."
+                    textSize = 12f
+                    setPadding(0, 8, 0, 0)
+                }
+
                 main.addView(title)
                 main.addView(clockText)
                 main.addView(dateText)
@@ -701,11 +832,18 @@ jobs:
                 main.addView(setBtn)
                 main.addView(alarmListTitle)
                 main.addView(alarmListContainer)
+                main.addView(settingsTitle)
+                main.addView(cbRingtone)
+                main.addView(cbVoice)
+                main.addView(cbVibration)
+                main.addView(downloadVoiceBtn)
+                main.addView(ttsStatusText)
 
                 root.addView(main)
                 setContentView(root)
 
                 renderAlarms()
+                checkOfflineVoiceStatus()
 
                 val handler = Handler(Looper.getMainLooper())
                 val ticker = object : Runnable {
@@ -717,6 +855,43 @@ jobs:
                 handler.post(ticker)
 
                 promptFullScreenIntent()
+            }
+
+            private fun checkOfflineVoiceStatus() {
+                var ttsRef: TextToSpeech? = null
+                ttsRef = TextToSpeech(this) { status ->
+                    if (status != TextToSpeech.SUCCESS) {
+                        ttsStatusText.text = "Voice engine unavailable"
+                        return@TextToSpeech
+                    }
+                    try {
+                        val result = ttsRef?.setLanguage(Locale.US)
+                        if (result == TextToSpeech.LANG_MISSING_DATA ||
+                            result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            ttsStatusText.text = "Offline English voice not installed. Tap Download."
+                            return@TextToSpeech
+                        }
+                        val voices = ttsRef?.voices
+                        val offlineFemale = voices?.firstOrNull {
+                            it.locale.language == "en" &&
+                                !it.isNetworkConnectionRequired &&
+                                it.name.contains("female", ignoreCase = true)
+                        }
+                        val offlineAny = voices?.firstOrNull {
+                            it.locale.language == "en" && !it.isNetworkConnectionRequired
+                        }
+                        ttsStatusText.text = when {
+                            offlineFemale != null ->
+                                "Offline female voice available: " + offlineFemale.name
+                            offlineAny != null ->
+                                "Offline voice available: " + offlineAny.name
+                            else ->
+                                "Only network voices available. Tap Download."
+                        }
+                    } catch (e: Exception) {
+                        ttsStatusText.text = "Voice status check failed"
+                    }
+                }
             }
 
             private fun requestPermissionsIfNeeded() {
@@ -815,14 +990,11 @@ jobs:
         }
         EOF
 
-        # Clean CRLF
         find . -maxdepth 5 -type f \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "*.properties" -o -name "*.kt" -o -name "*.xml" \) -exec sed -i 's/\r$//' {} + || true
 
-        # Generate Gradle 8.7 wrapper
         gradle wrapper --gradle-version 8.7 --distribution-type bin
         chmod +x gradlew
 
-        # Build
         ./gradlew assembleDebug --stacktrace --no-daemon
 
     - name: Upload APK
